@@ -1,4 +1,5 @@
-# Voice AI Assistant
+# ConversationalVoiceAI
+
 
 A voice-based assistant. You speak into the browser, the speech is transcribed locally, a Groq-hosted LLM writes a short reply, and the reply is read aloud with a local text-to-speech voice.
 
