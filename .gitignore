@@ -1,4 +1,5 @@
 .env
 vosk-env/
+.venv/
 __pycache__/
 frontend/node_modules/
