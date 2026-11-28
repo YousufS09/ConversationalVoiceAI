@@ -1,7 +1,10 @@
 import { useRef, useState } from "react";
 
-export function useRecorder(setTranscript: any, setResponse: any) {
-  const isRecordingRef = useRef(false);
+export function useRecorder(
+  setTranscript: (value: string) => void,
+  setResponse: (value: string) => void
+) {
+  const [isRecording, setIsRecording] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
@@ -105,11 +108,11 @@ export function useRecorder(setTranscript: any, setResponse: any) {
       }
     };
 
-    isRecordingRef.current = true;
+    setIsRecording(true);
   };
 
   const stopRecording = async () => {
-  isRecordingRef.current = false;
+  setIsRecording(false);
 
   const finalText = finalBufferRef.current.trim();
 
@@ -165,6 +168,6 @@ export function useRecorder(setTranscript: any, setResponse: any) {
   return {
     startRecording,
     stopRecording,
-    isRecording : isRecordingRef.current  
+    isRecording,
   };
 }
