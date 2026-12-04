@@ -1,159 +1,210 @@
-from fastapi import FastAPI, WebSocket
+"""Conversational Voice AI: HTTP and WebSocket API.
+
+Endpoints
+    GET  /health      liveness and configuration check
+    POST /transcribe  WAV audio -> text (Groq Whisper)
+    POST /process     text -> assistant reply (Groq chat), per-session history
+    POST /tts         text -> WAV speech (Piper, local)
+    WS   /ws          16 kHz PCM stream -> live transcript (Vosk, local)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
-from pydantic import BaseModel
-from dotenv import load_dotenv
-from vosk import Model, KaldiRecognizer
-from groq import Groq
+from pydantic import BaseModel, Field
 
-import os
-import json
-import subprocess
-import uuid
-from collections import defaultdict
+from config import Settings
+from groq_service import GroqService, UpstreamError
+from sessions import SessionStore
+from speech import SAMPLE_RATE, SpeechEngine
 
-# ---------------- LOAD ENV ----------------
-load_dotenv()
+settings = Settings.from_env()
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+logging.basicConfig(
+    level=settings.log_level,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("voice")
 
-app = FastAPI()
+MAX_WS_CHUNK_BYTES = 64 * 1024  # one audio frame from the browser is ~4 KB
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.speech = SpeechEngine.load(settings.vosk_model_dir, settings.piper_model_path)
+    app.state.sessions = SessionStore(
+        max_sessions=settings.max_sessions,
+        max_messages=settings.max_history_messages,
+        ttl_seconds=settings.session_ttl_seconds,
+    )
+    if settings.groq_api_key:
+        app.state.groq = GroqService(
+            api_key=settings.groq_api_key,
+            chat_model=settings.chat_model,
+            stt_model=settings.stt_model,
+            system_prompt=settings.system_prompt,
+            timeout_seconds=settings.groq_timeout_seconds,
+        )
+    else:
+        app.state.groq = None
+        logger.warning("GROQ_API_KEY is not set: /transcribe and /process will return 503")
+
+    logger.info("Ready (chat model %s, transcription model %s)", settings.chat_model, settings.stt_model)
+    yield
+
+
+app = FastAPI(title="Conversational Voice AI", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=list(settings.allowed_origins),
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
 
-client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 
-model = Model("model")
-conversation_store = defaultdict(list)
+# ---------------- request models ----------------
 
-# ---------------- REQUEST ----------------
-class RequestBody(BaseModel):
-    text: str
-
-
-# ===================== LLM =====================
-@app.post("/process")
-def process(data: RequestBody):
-    user_text = data.text.strip()
-
-    if not client:
-        return {"reply": "Groq API missing"}
-
-    if not user_text:
-        return {"reply": "No speech detected"}
-
-    history = conversation_store["default"]
-    history.append({"role": "user", "content": user_text})
-
-    SYSTEM_PROMPT = {
-        "role": "system",
-        "content": "You are a voice assistant. Keep replies short."
-    }
-
-    response = client.chat.completions.create(
-        model="openai/gpt-oss-20b",
-        messages=[SYSTEM_PROMPT, *history]
+class ProcessBody(BaseModel):
+    text: str = Field(min_length=1, max_length=settings.max_text_chars)
+    session_id: str = Field(
+        default="default", min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
     )
 
-    reply = response.choices[0].message.content #Extracts the actual text content from the response
-    history.append({"role": "assistant", "content": reply})
 
+class SpeakBody(BaseModel):
+    text: str = Field(min_length=1, max_length=settings.max_text_chars)
+
+
+def _groq(request: Request) -> GroqService:
+    groq = request.app.state.groq
+    if groq is None:
+        raise HTTPException(status_code=503, detail="GROQ_API_KEY is not configured on the server.")
+    return groq
+
+
+# ---------------- routes ----------------
+
+@app.get("/health")
+def health(request: Request):
+    return {"status": "ok", "llm_configured": request.app.state.groq is not None}
+
+
+@app.post("/process")
+def process(body: ProcessBody, request: Request):
+    groq = _groq(request)
+
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(status_code=422, detail="Text is empty.")
+
+    sessions: SessionStore = request.app.state.sessions
+    user_message = {"role": "user", "content": text}
+    history = sessions.history(body.session_id) + [user_message]
+
+    try:
+        reply = groq.chat(history)
+    except UpstreamError:
+        raise HTTPException(status_code=502, detail="The language model request failed. Try again.")
+
+    # Only store the turn once it has been answered.
+    sessions.append(body.session_id, user_message, {"role": "assistant", "content": reply})
     return {"reply": reply}
 
 
-# ===================== 🔥 FIXED PIPER TTS =====================
+@app.post("/transcribe")
+async def transcribe(request: Request):
+    groq = _groq(request)
+    limit = settings.max_audio_bytes
 
-PIPER_PATH = "piper"
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        raise HTTPException(status_code=413, detail="Audio is too large.")
 
-MODEL_PATH = os.path.abspath("models/en_US-amy-medium.onnx")
+    audio = bytearray()
+    async for chunk in request.stream():
+        audio.extend(chunk)
+        if len(audio) > limit:
+            raise HTTPException(status_code=413, detail="Audio is too large.")
 
-def text_to_speech(text: str):
+    if not audio:
+        return {"text": ""}
+
     try:
-        output_file = f"tts_{uuid.uuid4().hex}.wav" 
-
-        command = [
-            PIPER_PATH,
-            "--model", MODEL_PATH,
-            "--output_file", output_file 
-        ]
-
-        print("PIPER CMD:", command)
-
-        process = subprocess.run(
-            command,
-            input=text,
-            text=True,
-            capture_output=True #Captures both stdout and stderr from the Piper process, allowing us to print them for debugging purposes.
-        )
-
-        print("PIPER STDERR:", process.stderr)
-
-        if process.returncode != 0:
-            raise Exception("Piper failed") #Python raises an exception if the subprocess returns a non-zero exit code, indicating that the Piper command failed to execute successfully.
-
-        if not os.path.exists(output_file):#
-            raise Exception("Audio file not created")
-
-        with open(output_file, "rb") as f:
-            audio_bytes = f.read()
-
-        os.remove(output_file)
-
-        return audio_bytes
-
-    except Exception as e:
-        print("TTS ERROR:", repr(e))
-        raise
+        text = await run_in_threadpool(groq.transcribe, bytes(audio))
+    except UpstreamError:
+        raise HTTPException(status_code=502, detail="Transcription failed. Try again.")
+    return {"text": text}
 
 
-# ===================== TTS ENDPOINT =====================
 @app.post("/tts")
-def tts_endpoint(data: RequestBody):
+def tts(body: SpeakBody, request: Request):
+    speech: SpeechEngine = request.app.state.speech
     try:
-        audio_bytes = text_to_speech(data.text)
+        audio = speech.synthesize(body.text.strip())
+    except Exception:
+        logger.exception("Speech synthesis failed")
+        raise HTTPException(status_code=500, detail="Speech synthesis failed.")
+    return Response(content=audio, media_type="audio/wav")
 
-        return Response(
-            content=audio_bytes,
-            media_type="audio/wav",
-            headers={"Access-Control-Allow-Origin": "http://localhost:5173"}
-        )
 
-    except Exception as e:
-        return Response(
-            content=str(e),
-            status_code=500,
-            media_type="text/plain"
-        )
-# ===================== STT WEBSOCKET =====================
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
-    await websocket.accept()
+async def live_transcript(websocket: WebSocket):
+    """Stream 16 kHz mono PCM16 in; get PARTIAL:/FINAL: text out.
 
-    recognizer = KaldiRecognizer(model, 16000)
+    Send the text "EOF" when recording stops: the server flushes the last
+    words as FINAL:, sends DONE, and closes.
+    """
+    await websocket.accept()
+    recognizer = websocket.app.state.speech.new_recognizer()
+    max_stream_bytes = settings.max_stream_seconds * SAMPLE_RATE * 2
+    received = 0
 
     try:
         while True:
-            audio_chunk = await websocket.receive_bytes()
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                return
 
-            if recognizer.AcceptWaveform(audio_chunk):
-                result = json.loads(recognizer.Result())
-                text = result.get("text", "")
+            if message.get("text") == "EOF":
+                final = json.loads(await asyncio.to_thread(recognizer.FinalResult)).get("text", "")
+                if final:
+                    await websocket.send_text("FINAL:" + final)
+                await websocket.send_text("DONE")
+                await websocket.close()
+                return
 
+            chunk = message.get("bytes")
+            if not chunk:
+                continue
+
+            received += len(chunk)
+            if len(chunk) > MAX_WS_CHUNK_BYTES or received > max_stream_bytes:
+                await websocket.close(code=1009, reason="Audio stream too large")
+                return
+
+            if await asyncio.to_thread(recognizer.AcceptWaveform, chunk):
+                text = json.loads(recognizer.Result()).get("text", "")
                 if text:
-                    await websocket.send_text("FINAL:" + text) 
-
+                    await websocket.send_text("FINAL:" + text)
             else:
-                partial = json.loads(recognizer.PartialResult())
-                text = partial.get("partial", "")
-
+                text = json.loads(recognizer.PartialResult()).get("partial", "")
                 if text:
                     await websocket.send_text("PARTIAL:" + text)
 
-    except Exception as e: 
-        print("WS ERROR:", repr(e)) 
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        logger.exception("Live transcript stream failed")
+        try:
+            await websocket.close(code=1011)
+        except RuntimeError:
+            pass  # already closed
